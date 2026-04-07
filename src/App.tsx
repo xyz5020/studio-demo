@@ -11,6 +11,66 @@ import { ArrowLeft, Map as MapIcon, Loader2 } from 'lucide-react';
 
 const JIANGXI_ADCODE = '360000';
 
+function getGeoJsonUrls(adcode: string) {
+  return [`/geojson/${adcode}_full.json`, `/geojson/${adcode}.json`];
+}
+
+function isGeoJsonResponse(data: any, contentType?: string) {
+  if (contentType && !contentType.includes('application/json')) {
+    return false;
+  }
+
+  if (!data || typeof data !== 'object') {
+    return false;
+  }
+
+  return data.type === 'FeatureCollection' || data.type === 'Feature' || data.type === 'Topology';
+}
+
+function collectMaskCoordsFromGeometry(geometry: any) {
+  if (!geometry) return [];
+
+  if (geometry.type === 'Polygon') {
+    return [geometry.coordinates];
+  }
+
+  if (geometry.type === 'MultiPolygon') {
+    return geometry.coordinates;
+  }
+
+  return [];
+}
+
+function collectMaskCoords(geoJSON: any) {
+  if (!geoJSON) return [];
+
+  if (geoJSON.type === 'FeatureCollection') {
+    return geoJSON.features.flatMap((feature: any) =>
+      collectMaskCoordsFromGeometry(feature.geometry)
+    );
+  }
+
+  if (geoJSON.type === 'Feature') {
+    return collectMaskCoordsFromGeometry(geoJSON.geometry);
+  }
+
+  return collectMaskCoordsFromGeometry(geoJSON);
+}
+
+function getGeoJsonFeatures(geoJSON: any) {
+  if (!geoJSON) return [];
+
+  if (geoJSON.type === 'FeatureCollection') {
+    return geoJSON.features || [];
+  }
+
+  if (geoJSON.type === 'Feature') {
+    return [geoJSON];
+  }
+
+  return [];
+}
+
 export default function App() {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<any>(null);
@@ -45,7 +105,6 @@ export default function App() {
         layers: [
           new AMap.TileLayer.Satellite()
         ],
-        mapStyle: 'amap://styles/dark', // Optional dark style
       });
 
       map.on('zoomend', () => {
@@ -76,6 +135,25 @@ export default function App() {
     };
   }, []);
 
+  const fetchGeoJson = async (adcode: string) => {
+    for (const url of getGeoJsonUrls(adcode)) {
+      try {
+        const response = await axios.get(url);
+        const contentType = response.headers['content-type'];
+
+        if (isGeoJsonResponse(response.data, contentType)) {
+          return response.data;
+        }
+      } catch (error: any) {
+        if (error?.response?.status && error.response.status !== 404) {
+          throw error;
+        }
+      }
+    }
+
+    throw new Error(`No GeoJSON file found for adcode ${adcode}`);
+  };
+
   const loadMapData = async (adcode: string, name: string) => {
     setLoading(true);
     try {
@@ -89,8 +167,7 @@ export default function App() {
       geojsonLayerRef.current = null;
 
       // 1. Fetch map data from local file
-      const res = await axios.get(`/geojson/${adcode}.json`);
-      let rawData = res.data;
+      let rawData = await fetchGeoJson(adcode);
       let geoJSON: any = rawData;
       
       let maskCoords: any[] = [];
@@ -107,156 +184,123 @@ export default function App() {
           maskCoords = merged.coordinates.flat();
         }
       } else {
-        // Fallback for standard GeoJSON
-        if (geoJSON.features && geoJSON.features.length > 0) {
-          // Just use the first feature or merge them manually (simplified here)
-          const feature = geoJSON.features[0];
-          if (feature.geometry.type === 'Polygon') {
-            maskCoords = feature.geometry.coordinates;
-          } else if (feature.geometry.type === 'MultiPolygon') {
-            maskCoords = feature.geometry.coordinates.flat();
-          }
-        }
+        // Standard GeoJSON may contain multiple city polygons for the province.
+        // We need all of them so the mask clips everything outside Jiangxi.
+        maskCoords = collectMaskCoords(geoJSON);
       }
 
-      const subGeoJSON = geoJSON;
+      const subFeatures = getGeoJsonFeatures(geoJSON);
 
       // 3. Update Map Mask (using AMap's built-in mask)
       if (maskCoords && maskCoords.length > 0) {
         mapRef.current.setMask(maskCoords);
-        
-        // Also add an inverted polygon to darken the outside area (fallback/visual enhancement)
-        const outerRing = [
-          [-180, 90],
-          [180, 90],
-          [180, -90],
-          [-180, -90]
-        ];
-        
-        // Create an array with the outer ring and the mask coordinates as holes
-        let invertedPath: any[] = [outerRing];
-        
-        if (maskCoords && maskCoords.length > 0) {
-          if (Array.isArray(maskCoords[0]) && typeof maskCoords[0][0] === 'number') {
-            // It's a single polygon: [[lng, lat], ...]
-            invertedPath.push(maskCoords);
-          } else if (Array.isArray(maskCoords[0]) && Array.isArray(maskCoords[0][0])) {
-            // It's multiple polygons: [[[lng, lat], ...], ...]
-            maskCoords.forEach((poly: any) => {
-              invertedPath.push(poly);
-            });
-          }
-        }
-
-        const invertedPolygon = new AMap.Polygon({
-          path: invertedPath,
-          fillColor: '#0f172a', // slate-900
-          fillOpacity: 0.8,
-          strokeWeight: 0,
-          bubble: true // Allow events to pass through
-        });
-        
-        mapRef.current.add(invertedPolygon);
       }
 
       // 4. Draw sub-regions
       let subPolygons: any[] = [];
-      const geojson = new AMap.GeoJSON({
-        geoJSON: subGeoJSON,
-        getPolygon: function (geojson: any, lnglats: any) {
-          const polygon = new AMap.Polygon({
-            path: lnglats,
-            fillOpacity: 0.1,
-            fillColor: '#3b82f6',
-            strokeColor: '#60a5fa',
-            strokeWeight: 2,
-            strokeOpacity: 0.8,
-            cursor: 'pointer'
+      const overlays: any[] = [];
+
+      subFeatures.forEach((feature: any) => {
+        const geometry = feature?.geometry;
+        const lnglats = geometry?.coordinates;
+
+        if (!geometry || !lnglats) {
+          return;
+        }
+
+        const polygon = new AMap.Polygon({
+          path: lnglats,
+          fillOpacity: 0,
+          fillColor: '#3b82f6',
+          strokeColor: '#60a5fa',
+          strokeWeight: 2,
+          strokeOpacity: 0.9,
+          cursor: 'pointer',
+        });
+
+        subPolygons.push(polygon);
+        overlays.push(polygon);
+
+        const handleMouseOver = () => {
+          polygon.setOptions({ fillOpacity: 0.12, fillColor: '#60a5fa' });
+        };
+
+        const handleMouseOut = () => {
+          polygon.setOptions({ fillOpacity: 0, fillColor: '#3b82f6' });
+        };
+
+        const handleDrillDown = () => {
+          const props = feature?.properties || {};
+          const regionName = props.name || props.NAME;
+          const regionAdcode = props.adcode || props.PAC;
+
+          if (props.level === 'street') {
+            return;
+          }
+
+          if (regionAdcode && regionAdcode.toString() !== adcode) {
+            setMapHistory(prev => [...prev, { adcode, name }]);
+            loadMapData(regionAdcode.toString(), regionName);
+          }
+        };
+
+        polygon.on('mouseover', handleMouseOver);
+        polygon.on('mouseout', handleMouseOut);
+        polygon.on('click', handleDrillDown);
+
+        const regionName = feature?.properties?.name || feature?.properties?.NAME;
+        let center = feature?.properties?.center;
+
+        if (!center && lnglats && Array.isArray(lnglats) && lnglats.length > 0) {
+          let minLng = Infinity;
+          let maxLng = -Infinity;
+          let minLat = Infinity;
+          let maxLat = -Infinity;
+
+          const processPoint = (pt: any) => {
+            if (Array.isArray(pt) && pt.length >= 2 && typeof pt[0] === 'number') {
+              minLng = Math.min(minLng, pt[0]);
+              maxLng = Math.max(maxLng, pt[0]);
+              minLat = Math.min(minLat, pt[1]);
+              maxLat = Math.max(maxLat, pt[1]);
+            } else if (Array.isArray(pt)) {
+              pt.forEach(processPoint);
+            }
+          };
+
+          processPoint(lnglats);
+
+          if (minLng !== Infinity) {
+            center = [(minLng + maxLng) / 2, (minLat + maxLat) / 2];
+          }
+        }
+
+        if (regionName && center) {
+          const text = new AMap.Text({
+            text: regionName,
+            anchor: 'center',
+            position: center,
+            style: {
+              'background-color': 'transparent',
+              'border-width': 0,
+              'text-align': 'center',
+              'font-size': '12px',
+              'color': '#ffffff',
+              'font-weight': 'bold',
+              'text-shadow': '1px 1px 2px #000000',
+              'cursor': 'pointer',
+            },
           });
 
-          subPolygons.push(polygon);
-
-          const handleMouseOver = () => {
-            polygon.setOptions({ fillOpacity: 0.4, fillColor: '#60a5fa' });
-          };
-
-          const handleMouseOut = () => {
-            polygon.setOptions({ fillOpacity: 0.1, fillColor: '#3b82f6' });
-          };
-
-          const handleDrillDown = () => {
-            const props = geojson?.properties || {};
-            const regionName = props.name || props.NAME;
-            const regionAdcode = props.adcode || props.PAC;
-            
-            // Stop drilling down if it's beyond county/district level (e.g., street/township)
-            if (props.level === 'street') {
-              return;
-            }
-            if (regionAdcode && regionAdcode.toString() !== adcode) {
-              setMapHistory(prev => [...prev, { adcode, name }]);
-              // Load the specific adcode file from the geojson directory
-              loadMapData(regionAdcode.toString(), regionName);
-            }
-          };
-
-          polygon.on('mouseover', handleMouseOver);
-          polygon.on('mouseout', handleMouseOut);
-          polygon.on('click', handleDrillDown);
-
-          // Add label if center is available
-          const regionName = geojson?.properties?.name || geojson?.properties?.NAME;
-          let center = geojson?.properties?.center;
-          
-          // If no center is provided in properties, we could calculate a simple bounding box center
-          if (!center && lnglats && Array.isArray(lnglats) && lnglats.length > 0) {
-             let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
-             const processPoint = (pt: any) => {
-               if (Array.isArray(pt) && pt.length >= 2 && typeof pt[0] === 'number') {
-                 minLng = Math.min(minLng, pt[0]);
-                 maxLng = Math.max(maxLng, pt[0]);
-                 minLat = Math.min(minLat, pt[1]);
-                 maxLat = Math.max(maxLat, pt[1]);
-               } else if (Array.isArray(pt)) {
-                 pt.forEach(processPoint);
-               }
-             };
-             processPoint(lnglats);
-             if (minLng !== Infinity) {
-               center = [(minLng + maxLng) / 2, (minLat + maxLat) / 2];
-             }
-          }
-
-          if (regionName && center) {
-            const text = new AMap.Text({
-              text: regionName,
-              anchor: 'center',
-              position: center,
-              style: {
-                'background-color': 'transparent',
-                'border-width': 0,
-                'text-align': 'center',
-                'font-size': '12px',
-                'color': '#ffffff',
-                'font-weight': 'bold',
-                'text-shadow': '1px 1px 2px #000000',
-                'cursor': 'pointer'
-              }
-            });
-            
-            text.on('mouseover', handleMouseOver);
-            text.on('mouseout', handleMouseOut);
-            text.on('click', handleDrillDown);
-            
-            mapRef.current.add(text);
-          }
-
-          return polygon;
+          text.on('mouseover', handleMouseOver);
+          text.on('mouseout', handleMouseOut);
+          text.on('click', handleDrillDown);
+          overlays.push(text);
         }
       });
 
-      geojsonLayerRef.current = geojson;
-      mapRef.current.add(geojson);
+      geojsonLayerRef.current = overlays;
+      mapRef.current.add(overlays);
       
       // Fit map to the new boundaries
       // Pass the collected subPolygons so it doesn't try to fit the inverted mask (which covers the whole world)

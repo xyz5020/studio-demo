@@ -1,0 +1,5 @@
+{
+  "name": "Jiangxi Map Drill-down",
+  "description": "Interactive map of Jiangxi province with drill-down functionality and tile pattern background.",
+  "requestFramePermissions": []
+}

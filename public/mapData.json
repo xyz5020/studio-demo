@@ -1,0 +1,25 @@
+{
+  "type": "Topology",
+  "objects": {
+    "example": {
+      "type": "GeometryCollection",
+      "geometries": [
+        {
+          "type": "Polygon",
+          "arcs": [[0]],
+          "properties": {
+            "NAME": "Example Region",
+            "adcode": "100000"
+          }
+        }
+      ]
+    }
+  },
+  "arcs": [
+    [[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]
+  ],
+  "transform": {
+    "scale": [1, 1],
+    "translate": [115, 28]
+  }
+}
